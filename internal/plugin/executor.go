@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
 	"opencode-go-cliproxyapi/internal/adapter/chatcompletions"
+	"opencode-go-cliproxyapi/internal/adapter/decisions"
 	"opencode-go-cliproxyapi/internal/adapter/messages"
 	"opencode-go-cliproxyapi/internal/adapter/responses"
 	"opencode-go-cliproxyapi/internal/adapter/shared"
@@ -28,6 +29,17 @@ import (
 	"opencode-go-cliproxyapi/internal/config"
 	"opencode-go-cliproxyapi/internal/errclass"
 )
+
+const decisionsFormat = "openai-decisions"
+
+// The catalog is not trusted to supply a credential destination. Only the
+// default OpenCode Go endpoint uses the separate System One inference base.
+func executionURL(base string, rec catalog.ModelRecord) string {
+	if rec.Protocol == catalog.RouteSystemOne && strings.TrimRight(base, "/") == config.DefaultBaseURL {
+		base = "https://opencode.ai/inference/go/systemone/v1"
+	}
+	return catalog.JoinUpstreamURL(base, rec.EndpointPath)
+}
 
 // executorRequest mirrors rpcExecutorRequest: the SDK embeds
 // pluginapi.ExecutorRequest untagged, so its fields marshal under Go field
@@ -75,6 +87,9 @@ func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []b
 			StatusCode: http.StatusNotFound,
 		})
 	}
+	if (rec.Protocol == catalog.RouteSystemOne) != (req.SourceFormat == decisionsFormat) {
+		return nil, classEnvelope(&errclass.Error{Class: errclass.ClassUnsupported, Message: "decision models require /v1/decisions and cannot serve chat requests", StatusCode: 400})
+	}
 	return &resolvedExecution{cfg: cfg, rec: rec, key: key, tools: *shared.NewResponseTools()}, nil
 }
 
@@ -103,7 +118,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := executionURL(res.cfg.BaseURL, res.rec)
 	debugTrace("executor resolved public_model=%s upstream_model=%s route=%s url=%s key_count=%d", req.Model, res.rec.UpstreamID, res.rec.Protocol, url, len(res.cfg.APIKeys))
 	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
@@ -120,13 +135,23 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	}
 	debugTrace("executor received non-stream status=%d body_len=%d", resp.StatusCode, len(resp.Body))
 	if resp.StatusCode >= 400 {
-		return classEnvelope(shared.UpstreamStatusError(resp.StatusCode, resp.Body)), nil
+		failure := shared.UpstreamStatusError(resp.StatusCode, resp.Body)
+		if res.rec.Protocol == catalog.RouteSystemOne {
+			// Provider errors can contain private workspace URLs or echoed state.
+			failure.Message = http.StatusText(resp.StatusCode)
+		}
+		return classEnvelope(failure), nil
 	}
 	// Parse/envelope guard only; true OOM prevention belongs to the host transport's byte cap.
 	if int64(len(resp.Body)) > res.cfg.MaxResponseBytes {
 		return classEnvelope(errclass.Translation("response exceeds max-response-bytes")), nil
 	}
-	converted, eErr := convertNonStream(res.rec.Protocol, req.SourceFormat, resp.StatusCode, resp.Body, &res.tools)
+	var converted []byte
+	if res.rec.Protocol == catalog.RouteSystemOne {
+		converted, eErr = decisions.ConvertResponse(res.rec.PublicID, req.OriginalRequest, resp.Body)
+	} else {
+		converted, eErr = convertNonStream(res.rec.Protocol, req.SourceFormat, resp.StatusCode, resp.Body, &res.tools)
+	}
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
@@ -135,6 +160,8 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 
 func buildUpstreamRequest(route catalog.Route, upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, tools ...*shared.ResponseTools) ([]byte, *errclass.Error) {
 	switch route {
+	case catalog.RouteSystemOne:
+		return decisions.BuildRequest(upstreamModel, sourceBody)
 	case catalog.RouteChatCompletions:
 		return chatcompletions.BuildRequest(upstreamModel, sourceFormat, sourceBody, ts, tools...)
 	case catalog.RouteMessages:
@@ -153,6 +180,11 @@ func upstreamAuthHeaders(route catalog.Route, key, sessionID string) http.Header
 		// Chat Completions and Responses endpoints are OpenAI-style bearer.
 		h = chatcompletions.AuthHeaders(key)
 	}
+	if route == catalog.RouteSystemOne {
+		h.Set("Content-Type", "application/json")
+		h.Set("User-Agent", pluginName+"/"+pluginVersion)
+		return h
+	}
 	h.Set("x-opencode-session", sessionID)
 	return h
 }
@@ -162,6 +194,9 @@ const emptyOpenCodeSessionID = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 // resolveOpenCodeSessionID applies the FR-012/AC-H precedence: CPA's canonical
 // identity, an explicit inbound session header, then the existing content hash.
 func resolveOpenCodeSessionID(req executorRequest) (string, *errclass.Error) {
+	if req.SourceFormat == decisionsFormat {
+		return "", nil
+	}
 	if sid, ok := req.Metadata["canonical_session_id"].(string); ok && sid != "" {
 		return sid, nil
 	}
@@ -356,6 +391,9 @@ func (m *Manager) handleExecuteStream(request []byte) ([]byte, error) {
 // a background goroutine and executeStream returns okEnvelope immediately so the
 // host can start draining chunks to the downstream client without buffer deadlocks.
 func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
+	if req.SourceFormat == decisionsFormat {
+		return classEnvelope(&errclass.Error{Class: errclass.ClassUnsupported, Message: "decisions do not support streaming", StatusCode: 400}), nil
+	}
 	res, failEnv := m.resolveExecution(req)
 	if res == nil {
 		return failEnv, nil
@@ -370,7 +408,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := executionURL(res.cfg.BaseURL, res.rec)
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
 	defer cancel()

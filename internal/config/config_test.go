@@ -43,7 +43,7 @@ func TestLoadMinimalAppliesAllDefaults(t *testing.T) {
 	if !c.Catalog.StaleWhileUnavailable {
 		t.Errorf("StaleWhileUnavailable = false")
 	}
-	if !c.Protocols.ChatCompletions || !c.Protocols.Messages || !c.Protocols.Responses {
+	if !c.Protocols.ChatCompletions || !c.Protocols.Messages || !c.Protocols.Responses || c.Protocols.SystemOne {
 		t.Errorf("Protocols = %+v", c.Protocols)
 	}
 	if c.AllowHTTP {
@@ -76,6 +76,7 @@ protocols:
   chat-completions: false
   messages: false
   responses: false
+  systemone: true
 route-overrides:
   gpt-5.6-luna:
     protocol: responses
@@ -106,7 +107,7 @@ max-response-bytes: 1024
 	if c.Catalog.StaleWhileUnavailable {
 		t.Errorf("StaleWhileUnavailable = true")
 	}
-	if c.Protocols.ChatCompletions || c.Protocols.Messages || c.Protocols.Responses {
+	if c.Protocols.ChatCompletions || c.Protocols.Messages || c.Protocols.Responses || !c.Protocols.SystemOne {
 		t.Errorf("Protocols = %+v", c.Protocols)
 	}
 	o, ok := c.RouteOverrides["gpt-5.6-luna"]
@@ -335,4 +336,15 @@ func TestValidateURLRejectsQueryFragmentUserinfo(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSystemOneCannotBeSelectedByOverride(t *testing.T) {
+	_, err := Load([]byte(withKey + `protocols:
+  systemone: true
+route-overrides:
+  other:
+    protocol: systemone
+    endpoint: /v1/systemone
+`))
+	requireErrContains(t, err, `unsupported protocol "systemone"`)
 }

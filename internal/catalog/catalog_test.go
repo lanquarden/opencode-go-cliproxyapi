@@ -78,6 +78,7 @@ func TestRouteEndpointPath(t *testing.T) {
 		{RouteChatCompletions, "/v1/chat/completions"},
 		{RouteMessages, "/v1/messages"},
 		{RouteResponses, "/v1/responses"},
+		{RouteSystemOne, "/v1/systemone"},
 		{Route("bogus"), ""},
 	}
 	for _, c := range cases {
@@ -312,7 +313,7 @@ func TestRecommendedAPIRouting(t *testing.T) {
 			"weird-sys": {Protocol: "messages", Endpoint: "/v1/messages"},
 		}
 		fc := &fakeClient{resp: pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"data":[
-			{"id":"weird-sys","recommended_api":"systemone"}
+			{"id":"weird-sys","recommended_api":"future-api"}
 		]}`)}}
 		m := newManager(cfg, fc)
 		mustRefresh(t, m)
@@ -347,7 +348,7 @@ func TestRecommendedAPIRouting(t *testing.T) {
 			{"absent-model", "", `missing recommended_api`},
 			{"null-model", "null", `unsupported recommended_api "null"`},
 			{"empty-model", `""`, `unsupported recommended_api ""`},
-			{"sys-model", `"systemone"`, `unsupported recommended_api "systemone"`},
+			{"sys-model", `"systemone"`, `SystemOne requires jev-1.16, type decision and recommended_api systemone`},
 			{"emb-model", `"embeddings"`, `unsupported recommended_api "embeddings"`},
 			{"case-model", `"RESPONSES"`, `unsupported recommended_api "RESPONSES"`},
 			{"pad-model", `" messages "`, `unsupported recommended_api " messages "`},
@@ -1278,5 +1279,58 @@ func TestRefreshMalformedDataArray(t *testing.T) {
 	}
 	if _, ok := m.Lookup("glm-5.2"); !ok {
 		t.Fatal("stale snapshot must keep resolving glm-5.2 after malformed data")
+	}
+}
+
+func TestSystemOneOptInAndOverrideProtection(t *testing.T) {
+	cfg := testCfg()
+	cfg.RouteOverrides = map[string]config.RouteOverride{
+		"jev-1.16": {Protocol: "chat-completions", Endpoint: "/v1/chat/completions"},
+	}
+	fc := &fakeClient{resp: pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"data":[
+		{"id":"jev-1.16","type":"decision","recommended_api":"systemone"}
+	]}`)}}
+	disabled := New(cfg, fc)
+	mustRefresh(t, disabled)
+	if len(disabled.Models()) != 0 || len(disabled.Unsupported()) != 1 || !strings.Contains(disabled.Unsupported()[0].Reason, "disabled") {
+		t.Fatalf("default: models=%v unsupported=%v", disabled.Models(), disabled.Unsupported())
+	}
+	cfg.Protocols.SystemOne = true
+	enabled := New(cfg, fc)
+	enabled.SeedFrom(disabled)
+	rec, ok := enabled.Lookup("opencode-go/jev-1.16")
+	if !ok || rec.Protocol != RouteSystemOne || rec.EndpointPath != "/v1/systemone" || len(enabled.Warnings()) == 0 {
+		t.Fatalf("enabled: model=%+v warnings=%v", rec, enabled.Warnings())
+	}
+	disabled.SeedFrom(enabled)
+	if _, ok := disabled.Lookup("jev-1.16"); ok {
+		t.Fatal("seed retained disabled decision model")
+	}
+}
+
+func TestSystemOneRejectsIncompleteIdentity(t *testing.T) {
+	for _, entry := range []string{
+		`{"id":"jev-1.16","recommended_api":"systemone"}`,
+		`{"id":"jev-1.16","type":{},"recommended_api":"systemone"}`,
+		`{"id":"jev-1.16","type":"decision","recommended_api":"interactions"}`,
+		`{"id":"jev-1.16","recommended_api":"chat-completions"}`,
+		`{"id":"other","type":"decision","recommended_api":"systemone"}`,
+		`{"id":"other","type":"decision","recommended_api":"messages"}`,
+		`{"id":"other","recommended_api":"systemone"}`,
+		`{"id":"forced","recommended_api":"messages"}`,
+	} {
+		cfg := testCfg()
+		cfg.Protocols.SystemOne = true
+		cfg.RouteOverrides = map[string]config.RouteOverride{
+			"jev-1.16": {Protocol: "messages", Endpoint: "/v1/messages"},
+			"other":    {Protocol: "responses", Endpoint: "/v1/responses"},
+			"forced":   {Protocol: "systemone", Endpoint: "/v1/systemone"},
+		}
+		fc := &fakeClient{resp: pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"data":[` + entry + `,{"id":"ordinary","recommended_api":"messages"}]}`)}}
+		m := New(cfg, fc)
+		mustRefresh(t, m)
+		if len(m.Unsupported()) != 1 || len(m.Models()) != 1 || m.Models()[0].UpstreamID != "ordinary" {
+			t.Errorf("entry %s: models=%v unsupported=%v", entry, m.Models(), m.Unsupported())
+		}
 	}
 }
