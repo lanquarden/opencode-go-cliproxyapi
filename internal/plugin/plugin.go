@@ -27,12 +27,12 @@ const ProviderID = "opencode-go"
 // pluginName / pluginVersion are reported in registration metadata.
 const (
 	pluginName    = "opencode-go-cliproxyapi"
-	pluginVersion = "0.2.5"
+	pluginVersion = "0.2.5-manolo.1"
 )
 
 // githubRepoURL satisfies the host's validPlugin gate (host.go
 // validPlugin rejects empty Metadata.GitHubRepository).
-const githubRepoURL = "https://github.com/massiveits/opencode-go-cliproxyapi"
+const githubRepoURL = "https://github.com/lanquarden/opencode-go-cliproxyapi"
 
 // registerRefreshTimeout bounds ONLY the synchronous initial/reconfigure
 // refreshOnce so a slow catalog cannot block host startup/reconfigure for a
@@ -217,7 +217,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 		{
 			Name:        "protocols",
 			Type:        pluginapi.ConfigFieldTypeObject,
-			Description: "Protocol enable/disable switches (`chat-completions: bool`, `messages: bool`, `responses: bool`).",
+			Description: "Protocol enable/disable switches (`chat-completions: bool`, `messages: bool`, `responses: bool`, `systemone: bool` [opt-in]).",
 		},
 		{
 			Name:        "route-overrides",
@@ -243,7 +243,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 }
 
 func registrationEnvelope() []byte {
-	formats := []string{"openai", "claude", "openai-response"}
+	formats := []string{"openai", "claude", "openai-response", decisionsFormat}
 	return okEnvelope(registrationResult{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
@@ -426,6 +426,7 @@ func (m *Manager) handleModels() ([]byte, error) {
 				SupportedInputModalities:  rec.InputModes,
 				SupportedOutputModalities: rec.OutputModes,
 				Thinking:                  rec.Thinking,
+				SupportsDecisions:         rec.Protocol == catalog.RouteSystemOne,
 			})
 		}
 	}

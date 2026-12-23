@@ -41,6 +41,7 @@ type Protocols struct {
 	ChatCompletions bool
 	Messages        bool
 	Responses       bool
+	SystemOne       bool
 }
 
 type RouteOverride struct {
@@ -96,9 +97,11 @@ type rawProtocols struct {
 	ChatCompletions *bool `yaml:"chat-completions"`
 	Messages        *bool `yaml:"messages"`
 	Responses       *bool `yaml:"responses"`
+	SystemOne       *bool `yaml:"systemone"`
 }
 
 var (
+	// SystemOne requires verified catalog metadata, never a route override.
 	validProtocols = map[string]bool{"chat-completions": true, "messages": true, "responses": true}
 )
 
@@ -144,6 +147,7 @@ func Load(yamlBytes []byte) (Config, error) {
 			ChatCompletions: orDefault(raw.Protocols.ChatCompletions, true),
 			Messages:        orDefault(raw.Protocols.Messages, true),
 			Responses:       orDefault(raw.Protocols.Responses, true),
+			SystemOne:       orDefault(raw.Protocols.SystemOne, false),
 		},
 		RouteOverrides:   raw.RouteOverrides,
 		AllowHTTP:        raw.AllowHTTP,

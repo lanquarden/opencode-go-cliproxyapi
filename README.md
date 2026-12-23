@@ -35,8 +35,8 @@ This plugin exposes OpenCode Go as a single provider (`opencode-go`) backed by a
 
 ## Requirements
 
-- **CLIProxyAPI**: `v8.0.0+`
-- **Go Toolchain**: Go 1.26.7+ (with CGO enabled for C-shared build mode)
+- **CLIProxyAPI**: `v8.1.17` (tested host and SDK)
+- **Go Toolchain**: Go 1.26.10+ (with CGO enabled for C-shared build mode)
 
 ## Build
 
@@ -91,13 +91,14 @@ plugins:
         refresh-interval: "15m"          # discovery refresh cadence, min "1m" (default: "15m")
         stale-while-unavailable: true    # retain last good catalog snapshot on refresh failure (default: true)
 
-      # Protocol enable/disable switches (all default to true)
+      # Protocol switches (only System One defaults to false)
       protocols:
         chat-completions: true   # enables models routed to /v1/chat/completions
         messages: true           # enables models routed to /v1/messages
         responses: true          # enables models routed to /v1/responses
+        systemone: false        # opt in to Jev 1.16 on /v1/decisions
 
-      # Explicit route overrides per model (takes priority over recommended_api catalog routing)
+      # Overrides for chat models only
       route-overrides:
         "custom-model":
           protocol: "messages"           # "chat-completions" | "messages" | "responses"
@@ -123,6 +124,7 @@ plugins:
 | `protocols.chat-completions` | `bool` | `true` | Protocol switch for Chat Completions endpoints. |
 | `protocols.messages` | `bool` | `true` | Protocol switch for Messages endpoints. |
 | `protocols.responses` | `bool` | `true` | Protocol switch for Responses endpoints. |
+| `protocols.systemone` | `bool` | `false` | Enable Jev 1.16 decisions when the upstream catalog advertises it. |
 | `route-overrides` | `map` | `{}` | Map of model ID to `{ protocol: "...", endpoint: "..." }` overriding `recommended_api` catalog routing. Valid protocols: `chat-completions`, `messages`, `responses`. |
 | `request-timeout` | `duration` | `5m` | Upstream HTTP request timeout. Must be positive. |
 | `max-response-bytes` | `int64` | `67108864` (64 MiB) | Maximum non-streaming response body size in bytes. |
@@ -139,6 +141,48 @@ go test -tags debug ./... -cover
 
 # Run linter / vetting
 go vet ./...
+```
+
+## Jev 1.16 decisions (opt-in)
+
+Enable Jev 1.16 in the OpenCode Go workspace and set `protocols.systemone: true`
+in the plugin config. The upstream catalog must identify `jev-1.16` as a
+`decision` model with `recommended_api: systemone`. Route overrides cannot turn it
+into a chat model. Grant `opencode-go/jev-1.16` only to intended callers; keys
+without model policies may see the entire catalog.
+
+Use non-streaming `POST /v1/decisions` with a CPA inference key. The default
+model prefix is shown below. The Pi catalog (`GET /v1/models?client_version=pi`)
+marks eligible entries with `supports_decisions`; the standard list only gives IDs.
+
+```json
+{
+  "model": "opencode-go/jev-1.16",
+  "input": {"fruit": "apple", "colour": "red"},
+  "questions": [{"name": "red", "type": "predicate", "instructions": "Is the fruit red?"}]
+}
+```
+
+This implements the pi-ai subset: a JSON state object (also accepted as JSON
+text), named `choice`, `score` and `predicate` questions, and optionally one user
+message with `input_text` state followed by inline `input_image` PNG/JPEG data
+URLs. No remote image fetches. Image size constraints are enforced upstream.
+Answers are returned in question order, with predicate probabilities and
+zero-based scores. Only token usage is forwarded, not provider billing metadata.
+
+The default upstream is `https://opencode.ai/inference/go/systemone/v1/systemone`.
+A custom `base-url` receives `/systemone` relative to that base. Catalog-provided
+URLs are never used as credential destinations. The selected OpenCode Go key is
+shared with the other routes. Disable `systemone` to withdraw the model.
+
+For a Linux amd64 loopback test with a real CPA host and mock upstream, follow
+[the harness instructions](tests/jevhost/host_test.go). To also exercise caller
+policies, supply the pinned key-model-access v0.2.2 shared library. For one
+**billable** smoke test against an authorized CPA endpoint, set `CPA_HOST`
+(origin without `/v1`) and `CPA_KEY` privately, then run:
+
+```sh
+JEV_LIVE=1 go test -tags 'debug live' -count=1 -run '^TestLiveJev$' ./tests
 ```
 
 ## Account names and quotas

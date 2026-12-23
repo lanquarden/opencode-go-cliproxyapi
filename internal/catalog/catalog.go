@@ -2,7 +2,7 @@
 // normalizes metadata, assigns routes, and serves the last good snapshot
 // (FR-002, FR-003, FR-004, FR-010).
 //
-// Route resolution priority follows arch spec §5: user route override >
+// Except for decision models, route resolution priority follows arch spec §5: user route override >
 // recommended_api catalog routing > unsupported (excluded from the routable set,
 // kept in diagnostics).
 //
@@ -38,6 +38,7 @@ const (
 	RouteChatCompletions Route = "chat-completions"
 	RouteMessages        Route = "messages"
 	RouteResponses       Route = "responses"
+	RouteSystemOne       Route = "systemone"
 )
 
 // EndpointPath returns the upstream endpoint path for the route (FR-004).
@@ -46,6 +47,7 @@ var routeEndpoints = map[Route]string{
 	RouteChatCompletions: "/v1/chat/completions",
 	RouteMessages:        "/v1/messages",
 	RouteResponses:       "/v1/responses",
+	RouteSystemOne:       "/v1/systemone",
 }
 
 // EndpointPath returns the route's upstream endpoint path, or "" for
@@ -107,6 +109,7 @@ type rawModel struct {
 	// one malformed object is diagnosed instead of failing the catalog.
 	Limit          json.RawMessage `json:"limit"`
 	Modalities     json.RawMessage `json:"modalities"`
+	Type           json.RawMessage `json:"type"`
 	RecommendedAPI json.RawMessage `json:"recommended_api"`
 }
 
@@ -335,7 +338,7 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 }
 
 // protocolEnabled reports whether the resolved route's protocol flag is on
-// (spec 04 §4); flags default to true.
+// (spec 04 §4); only SystemOne defaults to false.
 func (m *Manager) protocolEnabled(r Route) bool {
 	switch r {
 	case RouteChatCompletions:
@@ -344,6 +347,8 @@ func (m *Manager) protocolEnabled(r Route) bool {
 		return m.cfg.Protocols.Messages
 	case RouteResponses:
 		return m.cfg.Protocols.Responses
+	case RouteSystemOne:
+		return m.cfg.Protocols.SystemOne
 	}
 	return true
 }
@@ -357,10 +362,27 @@ type resolveResult struct {
 	reason   string
 }
 
-// resolve applies route priority strictly: user route override >
+// resolve reserves decision models before applying ordinary route priority:
+// user route override >
 // recommended_api catalog routing > unsupported (arch §5).
 func (m *Manager) resolve(e rawModel) resolveResult {
-	if o, ok := m.cfg.RouteOverrides[e.ID]; ok {
+	var kind, v string
+	_ = json.Unmarshal(e.Type, &kind)
+	apiErr := json.Unmarshal(e.RecommendedAPI, &v)
+	o, overridden := m.cfg.RouteOverrides[e.ID]
+	// Decision payloads cannot be translated to chat. Require all three
+	// upstream markers, even when an override would otherwise rescue a model.
+	if e.ID == "jev-1.16" || kind == "decision" || v == string(RouteSystemOne) || Route(o.Protocol) == RouteSystemOne {
+		if e.ID != "jev-1.16" || kind != "decision" || v != string(RouteSystemOne) {
+			return resolveResult{reason: "SystemOne requires jev-1.16, type decision and recommended_api systemone"}
+		}
+		res := resolveResult{route: RouteSystemOne, ok: true}
+		if overridden {
+			res.warn = fmt.Sprintf("model %q: ignoring route override for decision model", e.ID)
+		}
+		return res
+	}
+	if overridden {
 		// Spec 04 §5: an override MUST be visible in diagnostics. Load
 		// validation (spec 04 §6) guarantees a known protocol, so the
 		// map lookup above is the only decision point here.
@@ -373,8 +395,7 @@ func (m *Manager) resolve(e rawModel) resolveResult {
 	if bytes.Equal(bytes.TrimSpace(e.RecommendedAPI), []byte("null")) {
 		return resolveResult{reason: fmt.Sprintf("unsupported recommended_api %q", string(e.RecommendedAPI))}
 	}
-	var v string
-	if err := json.Unmarshal(e.RecommendedAPI, &v); err != nil {
+	if apiErr != nil {
 		return resolveResult{reason: fmt.Sprintf("unsupported recommended_api %q", string(e.RecommendedAPI))}
 	}
 	if route, ok := routeFromString(v); ok {
